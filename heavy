@@ -1,0 +1,389 @@
+#!/bin/bash
+# heavy — run a heavy job (test suite, build, browser run, video encode, repack) through one admission gate
+# shared by every shell and agent session of this user on this machine.
+#
+# Why: several sessions that each obey "one heavy job at a time, under a memory cap" still overload a machine
+# together, because none of them can see the others. This gate is the shared view: N slots for the whole
+# machine (flock), FIFO waiting, fewer slots while the machine is loaded, and the memory cap applied for you.
+#
+# Usage:
+#   heavy [options] -- <command> [args…]      run <command> when a slot is free, under the cap
+#   heavy -d -n <name> [options] -- <cmd…>    same, detached as transient unit heavy-<name>.service (survives an
+#                                             SSH drop; -n is mandatory; follow: journalctl --user -u heavy-<name> -f)
+#   heavy status                              slots, holders, queue, load, last runs
+#   heavy --help
+#
+# Options:
+#   -n NAME        label shown in `heavy status` and the log (default: the command's basename)
+#   -m MEM         MemoryMax for the job (default $HEAVY_MEM or 4G). MemorySwapMax is always 0: a job that outgrows
+#                  its cap fails fast inside its own cgroup instead of dragging the whole machine into swap.
+#   -s SLOTS       heavy jobs allowed at once (default $HEAVY_SLOTS or 2). It is a machine-wide limit: every caller
+#                  should use the same value.
+#   -w SECS        max wait for a slot (default $HEAVY_WAIT or 7200). Timeout → exit 75 (EX_TEMPFAIL), command never runs.
+#   -t SECS        max time the job may hold its slot (default $HEAVY_MAX_SECS or 10800 = 3 h; 0 = no limit). On expiry
+#                  the job's scope gets SIGTERM, 10 s grace, then is stopped; exit 124 (like timeout(1)).
+#   -l LOAD        adaptive concurrency: slot 0 is always open; the other slots open only while the 1-min load
+#                  average is ≤ LOAD (default $HEAVY_LOAD_MAX or 8). One heavy job always makes progress; a second
+#                  one joins only when the machine can take it.
+#   --nice N       niceness for the job (default 10)
+#   --cwd DIR      run the command in DIR (default: the caller's cwd, also with -d)
+#
+# Behaviour worth knowing:
+#   · FIFO: waiters take a ticket; only the oldest live ticket scans for a slot, so nobody starves behind later arrivals.
+#   · The job runs in its own transient scope (CPUWeight=50, OOMPolicy=continue so an OOM kill still reports the
+#     peak and exit 137). The io controller is usually not delegated to the user manager, so there is no IOWeight;
+#     the job gets `ionice -c2 -n7` instead. SIGINT/SIGQUIT dispositions are restored for the job; stdin is passed through.
+#   · Ctrl-C / SIGTERM to heavy: the same signal goes to every process of the job's scope, 10 s grace, then the scope
+#     is stopped; heavy exits 128+signal. When the job ends, leftovers (browsers, dev servers) are stopped with the
+#     scope, so the slot's lifetime is the job's.
+#   · A heavy inside a heavy job runs the inner command directly (no second slot, no deadlock): HEAVY_ACTIVE=1.
+#   · Watch modes (--watch, --watchAll, --watch-all) are refused: they never exit and would hold a slot forever.
+#     Run once instead (for example `vitest run`).
+#   · -d runs in the caller's cwd with the caller's PATH; pass more variables by name in HEAVY_PASS_ENV="A,B".
+#   · Exit codes: the command's; 124 hit -t; 75 no slot within -w; 70 the scope could not be created (no user bus?);
+#     64 usage.
+#   · Log: one JSON line per run (also timeouts) in $HEAVY_LOG: name, slot, wait_s, duration_s, rc, mem (peak),
+#     oom_kills — read mem to choose -m.
+# Environment: HEAVY_DIR (default ${XDG_STATE_HOME:-~/.local/state}/heavy), HEAVY_LOG (default $HEAVY_DIR/log.jsonl),
+#   HEAVY_SLOTS, HEAVY_MEM, HEAVY_WAIT, HEAVY_LOAD_MAX, HEAVY_MAX_SECS, HEAVY_PASS_ENV.
+# Tests: ./test.sh (real jobs, in a throwaway state directory).
+
+set -uo pipefail
+
+HEAVY_DIR=${HEAVY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/heavy}
+HEAVY_LOG=${HEAVY_LOG:-$HEAVY_DIR/log.jsonl}
+SLOTS=${HEAVY_SLOTS:-2}
+LOAD_MAX=${HEAVY_LOAD_MAX:-8}
+MEM=${HEAVY_MEM:-4G}
+WAIT=${HEAVY_WAIT:-7200}
+MAXT=${HEAVY_MAX_SECS:-10800}
+NICE=10
+NAME=""
+CWD=""
+DETACH=0
+INNER=0          # set by -d's inner invocation: already inside a capped transient service, no nested scope
+SLOT=""
+SLOT_FD=""
+SCOPE_UNIT=""
+HOLDER=""
+TICKET=""
+JOB_PID=""
+CMD=()
+wait_s=0
+t0=0
+
+usage() { sed -n '2,/^# Tests:/p' "$0" | sed 's/^# \{0,1\}//'; }
+die_usage() { echo "heavy: $*" >&2; echo "heavy: usage: heavy [options] -- <command…> | heavy status | heavy --help" >&2; exit 64; }
+
+# ── argument parsing ────────────────────────────────────────────────────────────────────────────────────────
+[[ $# -gt 0 ]] || die_usage "no command (the command goes after --)"
+case "$1" in
+  --help|-h) usage; exit 0 ;;
+  status) MODE=status; shift ;;
+  *) MODE=run ;;
+esac
+
+if [[ $MODE == run ]]; then
+  SEEN_SEP=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n) NAME=${2:?-n needs a value}; shift 2 ;;
+      -m) MEM=${2:?-m needs a value}; shift 2 ;;
+      -s) SLOTS=${2:?-s needs a value}; shift 2 ;;
+      -w) WAIT=${2:?-w needs a value}; shift 2 ;;
+      -t) MAXT=${2:?-t needs a value}; shift 2 ;;
+      -l) LOAD_MAX=${2:?-l needs a value}; shift 2 ;;
+      --nice) NICE=${2:?--nice needs a value}; shift 2 ;;
+      --cwd) CWD=${2:?--cwd needs a value}; shift 2 ;;
+      -d|--detach) DETACH=1; shift ;;
+      --no-scope) INNER=1; shift ;;
+      --) SEEN_SEP=1; shift; break ;;
+      -*) die_usage "unknown option $1" ;;
+      *) die_usage "the command must come after -- (got '$1' first)" ;;
+    esac
+  done
+  (( SEEN_SEP )) || die_usage "missing -- before the command"
+  [[ $# -gt 0 ]] || die_usage "no command after --"
+  (( DETACH )) && [[ -z $NAME ]] && die_usage "-d needs an explicit -n NAME (the unit is heavy-NAME.service)"
+  [[ -n $NAME ]] || NAME=$(basename -- "$1")
+  [[ $SLOTS =~ ^[0-9]+$ ]] || die_usage "-s must be a positive integer"
+  SLOTS=$((10#$SLOTS)); (( SLOTS >= 1 )) || die_usage "-s must be a positive integer"
+  [[ $WAIT =~ ^[0-9]+$ ]] || die_usage "-w must be seconds"
+  WAIT=$((10#$WAIT))
+  [[ $MAXT =~ ^[0-9]+$ ]] || die_usage "-t must be seconds (0 = no limit)"
+  MAXT=$((10#$MAXT))
+  for a in "$@"; do
+    case $a in
+      --watch|--watchAll|--watch-all|--watch=true)
+        die_usage "watch mode ($a) never exits and would hold a slot forever — run once (e.g. vitest run)" ;;
+    esac
+  done
+  [[ $LOAD_MAX =~ ^-?[0-9]+([.][0-9]+)?$ ]] || die_usage "-l must be a number"
+  [[ $NICE =~ ^-?[0-9]+$ ]] || die_usage "--nice must be an integer"
+  if [[ -n ${HEAVY_ACTIVE:-} ]]; then
+    # Already inside a heavy job: the parent holds the slot and the cap. A second slot here would deadlock.
+    cd "${CWD:-.}" || exit 126
+    exec "$@"
+  fi
+fi
+
+mkdir -p "$HEAVY_DIR/queue" || { echo "heavy: cannot create $HEAVY_DIR" >&2; exit 1; }
+SAFE_NAME=$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-48)
+
+loadavg1() { cut -d' ' -f1 /proc/loadavg; }
+load_high() { awk -v l="$(loadavg1)" -v m="$LOAD_MAX" 'BEGIN { exit !(l + 0 > m + 0) }'; }
+
+holders_line() {
+  local f out=""
+  shopt -s nullglob
+  for f in "$HEAVY_DIR"/slot.[0-9]*; do
+    [[ $f == *.holder ]] && continue
+    if [[ -s $f.holder ]] && ! flock -n "$f" true 2>/dev/null; then
+      out+="slot ${f##*/slot.}: $(cut -c1-120 "$f.holder"); "
+    fi
+  done
+  shopt -u nullglob
+  printf '%s' "${out:-no holder info}"
+}
+
+queue_live() {   # prints "<count> <names…>" of live tickets, removing dead ones
+  local f pid n=0 names=""
+  shopt -s nullglob
+  for f in "$HEAVY_DIR"/queue/*; do
+    pid=${f##*.}
+    if ! kill -0 "$pid" 2>/dev/null; then rm -f "$f"; continue; fi
+    n=$((n + 1)); names+="$(head -c 40 "$f" 2>/dev/null | tr -d '\n') "
+  done
+  shopt -u nullglob
+  printf '%d %s' "$n" "$names"
+}
+
+log_run() {   # rc wait_s duration_s peak_bytes oom_kills slot cmd…
+  H_NAME=$NAME H_RC=$1 H_WAIT=$2 H_DUR=$3 H_PEAK=$4 H_OOM=$5 H_SLOT=$6 H_MEM=$MEM H_LOG=$HEAVY_LOG H_PID=$$ \
+  python3 - "${@:7}" <<'PY' 2>/dev/null
+import json, os, sys, time
+peak = os.environ.get("H_PEAK") or ""
+slot = os.environ.get("H_SLOT") or ""
+rec = {"ts": round(time.time(), 3), "name": os.environ["H_NAME"], "slot": (int(slot) if slot.isdigit() else None),
+       "wait_s": int(os.environ["H_WAIT"]), "duration_s": int(os.environ["H_DUR"]), "rc": int(os.environ["H_RC"]),
+       "mem": (f"{int(peak) / 2**20:.0f}M" if peak.isdigit() else None),
+       "oom_kills": int(os.environ.get("H_OOM") or 0), "cap": os.environ["H_MEM"],
+       "cmd": " ".join(sys.argv[1:])[:300], "pid": int(os.environ["H_PID"])}
+with open(os.environ["H_LOG"], "a", encoding="utf-8", errors="backslashreplace") as f:
+    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+PY
+}
+
+# ── status ──────────────────────────────────────────────────────────────────────────────────────────────────
+if [[ $MODE == status ]]; then
+  printf 'heavy: load=%s (slots 1+ open only while load ≤ %s)  dir=%s\n' "$(loadavg1)" "$LOAD_MAX" "$HEAVY_DIR"
+  shopt -s nullglob
+  slots_seen=0
+  for f in "$HEAVY_DIR"/slot.[0-9]*; do
+    [[ $f == *.holder ]] && continue
+    slots_seen=$((slots_seen + 1))
+    i=${f##*/slot.}
+    # Probe under the lock: if we get it, the slot is free and any holder file is stale (its heavy was killed).
+    if flock -n "$f" rm -f "$f.holder" 2>/dev/null; then
+      printf 'slot %s: free\n' "$i"
+    else
+      printf 'slot %s: busy  %s\n' "$i" "$( [[ -s $f.holder ]] && cat "$f.holder" || echo '(holder unknown)')"
+    fi
+  done
+  shopt -u nullglob
+  (( slots_seen )) || printf 'slots 0..%d: free (never used)\n' "$((SLOTS - 1))"
+  read -r qn qnames <<<"$(queue_live)"
+  printf 'waiting: %s %s\n' "$qn" "${qnames:-}"
+  if [[ -s $HEAVY_LOG ]]; then
+    echo "recent:"
+    tail -n 5 "$HEAVY_LOG" | python3 -c '
+import json, sys, datetime
+for line in sys.stdin:
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    ts = datetime.datetime.fromtimestamp(r.get("ts", 0)).strftime("%m-%d %H:%M")
+    n = r.get("name", "?"); rc = r.get("rc"); w = r.get("wait_s"); d = r.get("duration_s"); m = r.get("mem"); o = r.get("oom_kills", 0)
+    print("  %s %-24s rc=%s wait=%ss dur=%ss peak=%s%s" % (ts, n, rc, w, d, m, (" oom=%d" % o) if o else ""))
+'
+  fi
+  exit 0
+fi
+
+# ── detached: re-run ourselves inside a transient service that carries the cap ──────────────────────────────
+if (( DETACH )); then
+  unit="heavy-$SAFE_NAME"
+  args=(--user --unit="$unit" --collect -q
+        -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUWeight=50 -p OOMPolicy=continue
+        --working-directory="${CWD:-$PWD}" --setenv=PATH
+        --setenv=HEAVY_DIR="$HEAVY_DIR" --setenv=HEAVY_LOG="$HEAVY_LOG" --setenv=HEAVY_SLOTS="$SLOTS"
+        --setenv=HEAVY_LOAD_MAX="$LOAD_MAX")
+  IFS=', ' read -r -a pass_vars <<<"${HEAVY_PASS_ENV:-}"
+  for v in "${pass_vars[@]}"; do
+    [[ -n $v && -n ${!v:-} ]] && args+=(--setenv="$v")   # name only: the value never appears in argv
+  done
+  self=$(readlink -f -- "$0")
+  if systemd-run "${args[@]}" -- "$self" --no-scope -n "$NAME" -m "$MEM" -w "$WAIT" -t "$MAXT" -l "$LOAD_MAX" --nice "$NICE" -- "$@"; then
+    echo "heavy: detached as $unit.service — follow: journalctl --user -u $unit -f ; queue: heavy status"
+    exit 0
+  fi
+  echo "heavy: could not start $unit.service (name taken? systemctl --user status $unit)" >&2
+  exit 1
+fi
+
+# ── slot acquisition (FIFO ticket, adaptive slots) ──────────────────────────────────────────────────────────
+release() {
+  [[ -n $HOLDER && -f $HOLDER ]] && rm -f "$HOLDER"
+  [[ -n $TICKET && -f $TICKET ]] && rm -f "$TICKET"
+  [[ -n $SLOT_FD ]] && eval "exec $SLOT_FD>&-"
+  HOLDER=""; TICKET=""; SLOT_FD=""
+}
+# shellcheck disable=SC2317  # reached through the traps below
+on_signal() {
+  local sig=$1 signo i
+  case $sig in INT) signo=2 ;; TERM) signo=15 ;; *) signo=1 ;;
+  esac
+  trap '' INT TERM HUP
+  [[ -n ${SLEEPER:-} ]] && kill "$SLEEPER" 2>/dev/null
+  echo "heavy: SIG$sig — stopping '$NAME'" >&2
+  if [[ -n $JOB_PID ]]; then
+    # Forward the same signal to every process of the job (the scope's cgroup), then give it 10 s.
+    if [[ -n $SCOPE_UNIT ]] && systemctl --user kill --signal="$sig" "$SCOPE_UNIT" 2>/dev/null; then :
+    else kill -"$sig" "$JOB_PID" 2>/dev/null; fi
+    for ((i = 0; i < 20; i++)); do kill -0 "$JOB_PID" 2>/dev/null || break; sleep 0.5; done
+    if kill -0 "$JOB_PID" 2>/dev/null; then
+      [[ -n $SCOPE_UNIT ]] && systemctl --user stop "$SCOPE_UNIT" 2>/dev/null
+      kill -TERM "$JOB_PID" 2>/dev/null
+    fi
+    [[ -n $SCOPE_UNIT ]] && systemctl --user stop "$SCOPE_UNIT" 2>/dev/null   # reap leftovers
+    wait "$JOB_PID" 2>/dev/null
+    log_run $((128 + signo)) "$wait_s" $(( $(date +%s) - t0 )) "" 0 "$SLOT" "${CMD[@]}"
+  fi
+  release
+  exit $((128 + signo))
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+trap release EXIT
+
+# shellcheck disable=SC2016  # the inner bash expands $1 and $c
+take_ticket() {
+  local n
+  n=$(flock "$HEAVY_DIR/queue.lock" bash -c 'c=$(cat "$1" 2>/dev/null || echo 0); c=$((10#$c + 1)); printf "%012d" "$c" | tee "$1"' _ "$HEAVY_DIR/queue.counter")
+  TICKET="$HEAVY_DIR/queue/$n.$$"
+  printf '%s\n' "$NAME" > "$TICKET"
+}
+my_turn() {   # true when my ticket is the oldest one whose owner is still alive
+  local f pid
+  shopt -s nullglob
+  for f in "$HEAVY_DIR"/queue/*; do
+    pid=${f##*.}
+    if ! kill -0 "$pid" 2>/dev/null; then rm -f "$f"; continue; fi
+    shopt -u nullglob
+    [[ $f == "$TICKET" ]]
+    return
+  done
+  shopt -u nullglob
+  return 0
+}
+
+take_ticket
+t_wait0=$(date +%s)
+deadline=$(( t_wait0 + WAIT ))
+announced=0
+while :; do
+  if my_turn; then
+    for ((i = 0; i < SLOTS; i++)); do
+      if (( i > 0 )) && load_high; then continue; fi      # under load only slot 0 is open
+      exec {fd}>>"$HEAVY_DIR/slot.$i" || continue
+      if flock -n "$fd"; then SLOT=$i; SLOT_FD=$fd; break 2; fi
+      eval "exec $fd>&-"
+    done
+  fi
+  if (( $(date +%s) >= deadline )); then
+    echo "heavy: no free slot in ${WAIT}s for '$NAME' — not started (exit 75). $(holders_line)" >&2
+    log_run 75 "$WAIT" 0 "" 0 "" "$@"
+    exit 75
+  fi
+  if (( ! announced )); then
+    read -r qn _ <<<"$(queue_live)"
+    if load_high; then
+      echo "heavy: load $(loadavg1) > $LOAD_MAX, only slot 0 is open and it is busy; '$NAME' waiting (queue $qn, ≤ ${WAIT}s). $(holders_line)" >&2
+    else
+      echo "heavy: all $SLOTS slots busy, '$NAME' waiting (queue $qn, ≤ ${WAIT}s). $(holders_line)" >&2
+    fi
+    announced=1
+  fi
+  sleep 2
+done
+rm -f "$TICKET"; TICKET=""
+HOLDER="$HEAVY_DIR/slot.$SLOT.holder"
+printf 'pid=%s name=%s since=%s max=%s cmd=%s\n' "$$" "$NAME" "$(date -u +%H:%M:%SZ)" "$( (( MAXT )) && echo "${MAXT}s" || echo none)" "$(printf '%q ' "$@" | cut -c1-160)" > "$HOLDER"
+wait_s=$(( $(date +%s) - t_wait0 ))
+
+# ── run ─────────────────────────────────────────────────────────────────────────────────────────────────────
+t0=$(date +%s)
+peakfile="$HEAVY_DIR/.peak.$$"
+CMD=("$@")
+export HEAVY_ACTIVE=1 HEAVY_LOCK_FD=$SLOT_FD HEAVY_NICE=$NICE HEAVY_CWD=${CWD:-.} HEAVY_PEAKFILE=$peakfile
+# The wrapper keeps the slot's lock fd (so the slot lives exactly as long as the job's scope) but closes it for the
+# job itself; restores SIGINT/SIGQUIT (an `&` child of a non-interactive shell has them ignored); records the
+# cgroup's peak memory and oom_kill count on exit, even when the job is killed.
+# shellcheck disable=SC2016  # expanded later, by the job's own bash
+wrapper='cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+finish() { cat "$cg/memory.peak" > "$HEAVY_PEAKFILE" 2>/dev/null; awk "/^oom_kill /{print \$2}" "$cg/memory.events" > "$HEAVY_PEAKFILE.oom" 2>/dev/null; }
+trap finish EXIT
+: > "$HEAVY_PEAKFILE.started"
+cd "$HEAVY_CWD" || exit 126
+nice -n "$HEAVY_NICE" ionice -c2 -n7 env --default-signal=INT,QUIT "$@" {HEAVY_LOCK_FD}>&-
+exit $?'
+# The job runs in the background and heavy `wait`s on it: bash runs a trap only when it is not waiting on a
+# FOREGROUND child, so a foreground job would have made SIGTERM/SIGINT to heavy wait for the job to finish.
+# `<&0` keeps the caller's stdin (an `&` command would otherwise get /dev/null).
+if (( INNER )); then
+  bash -c "$wrapper" _ "$@" <&0 &
+else
+  SCOPE_UNIT="heavy-$SAFE_NAME-$$.scope"
+  systemd-run --user --scope --collect -q --unit="heavy-$SAFE_NAME-$$" \
+    -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUWeight=50 -p OOMPolicy=continue \
+    -- bash -c "$wrapper" _ "$@" <&0 &
+fi
+JOB_PID=$!
+timed_out=0
+if (( MAXT > 0 )); then
+  sleep "$MAXT" {SLOT_FD}>&- &      # the sleeper must not inherit the slot lock (a SIGKILLed heavy would keep it)
+  SLEEPER=$!
+  done_pid=""
+  wait -n -p done_pid "$JOB_PID" "$SLEEPER"; rc=$?
+  if [[ $done_pid == "$SLEEPER" ]]; then
+    timed_out=1
+    echo "heavy: '$NAME' held its slot for ${MAXT}s (-t) — stopping it" >&2
+    if [[ -n $SCOPE_UNIT ]] && systemctl --user kill --signal=TERM "$SCOPE_UNIT" 2>/dev/null; then :
+    else kill -TERM "$JOB_PID" 2>/dev/null; fi
+    for ((i = 0; i < 20; i++)); do kill -0 "$JOB_PID" 2>/dev/null || break; sleep 0.5; done
+    [[ -n $SCOPE_UNIT ]] && systemctl --user stop "$SCOPE_UNIT" 2>/dev/null
+    kill -KILL "$JOB_PID" 2>/dev/null
+    wait "$JOB_PID" 2>/dev/null
+    rc=124
+  else
+    kill "$SLEEPER" 2>/dev/null; wait "$SLEEPER" 2>/dev/null
+  fi
+  SLEEPER=""
+else
+  wait "$JOB_PID"; rc=$?
+fi
+if (( ! timed_out )) && [[ ! -e $peakfile.started ]]; then
+  echo "heavy: the job never started (could not create the scope — no user bus? systemd-run said rc=$rc)" >&2
+  rc=70
+fi
+[[ -n $SCOPE_UNIT ]] && systemctl --user stop "$SCOPE_UNIT" 2>/dev/null   # leftovers die with the scope
+JOB_PID=""; SCOPE_UNIT=""
+duration=$(( $(date +%s) - t0 ))
+peak=$(cat "$peakfile" 2>/dev/null || echo "")
+oom=$(cat "$peakfile.oom" 2>/dev/null || echo 0)
+rm -f "$peakfile" "$peakfile.oom" "$peakfile.started"
+release
+log_run "$rc" "$wait_s" "$duration" "$peak" "${oom:-0}" "$SLOT" "${CMD[@]}"
+exit "$rc"
