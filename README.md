@@ -105,10 +105,12 @@ Settings are flags or environment variables. Every caller on the machine should 
 - bash 5.1 or newer (`wait -n -p`), `flock`, `python3` (it writes the log line), and an `env` that has
   `--default-signal`.
 
-Tested on one machine only: Ubuntu 24.04, systemd 255, bash 5.2, GNU coreutils 9.4, util-linux 2.39, arm64.
-Nothing else has been tried.
+Tested in two places: my machine (Ubuntu 24.04, systemd 255, bash 5.2, GNU coreutils 9.4, util-linux 2.39, arm64)
+and GitHub's ubuntu-24.04 runner, where `test.sh` runs on every push. Nothing else has been tried.
 
 ## Tests
+
+The same lint and tests run on GitHub on every push: see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 `./test.sh` runs real jobs through the gate in a throwaway state directory. The jobs are tiny: `sleep`,
 `echo`, and one Python allocation that is meant to be killed. This is its real output:
